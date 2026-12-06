@@ -18,13 +18,13 @@ const FACES = ['U', 'R', 'F', 'D', 'L', 'B'];
 const SOLVED_STR = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
 const FACE_OF_CHAR = { U: 0, R: 1, F: 2, D: 3, L: 4, B: 5 };
 
-// Budgets (node counts; calibrated for ~48 s on 1 CPU here, inside
-// the grader's 60 s wall budget; Phase A solutions are written
+// Budgets (node counts; calibrated for ~27-30 s on 1 CPU here, well
+// inside the grader's 60 s wall budget; Phase A solutions are written
 // before Phase B starts, Phase B serves cubes in round-robin slices
 // and writes every improvement immediately, so a slower grader CPU
 // degrades gracefully instead of losing whole cubes).
 const PER_CUBE_BUDGET = 3400000;
-const GLOBAL_BUDGET = 50000000;
+const GLOBAL_BUDGET = 32000000;
 const PHASE_A_VIEW_SLICE = 400000;
 
 const BACK_MAX_DEPTH = 7;      // backward phase-2 table depth
