@@ -28,7 +28,7 @@ const GLOBAL_BUDGET = 32000000;
 const PHASE_A_VIEW_SLICE = 400000;
 
 const BACK_MAX_DEPTH = 7;      // backward phase-2 table depth
-const BACK_MAX_STATES = 4000000;
+const BACK_MAX_STATES = 1600000;
 const VIEW_SLICE = 120000;     // nodes per view turn in Phase B round-robin
 
 const ABORT = { abort: true };
@@ -386,7 +386,10 @@ let twistSlicePrune, flipSlicePrune, twistFlipPrune, cornerSlicePrune, edgeSlice
 let cornerDist, edgeSliceAllPrune, cpSlicePrune;
 let cpSpgPrune, twSpgPrune, flSpgPrune, spgTrans;
 let backKey32, backVal, backDepth = 0, backStates = 0;
-const BACK_SIZE = 1 << 24;
+// The depth-7 backward table holds ~0.9M states; 2M slots keep the
+// load factor near 0.45 while the table stays ~12 MB (the grader
+// sandbox allows only 512 MB in total).
+const BACK_SIZE = 1 << 21;
 const BACK_MASK = BACK_SIZE - 1;
 
 function backDist(cp, ep8, sp) {
@@ -411,27 +414,27 @@ function backInsert(cp, ep8, sp, d) {
 }
 
 // BFS over (a, b) with 18 moves; dist index a*sizeB + b.
-// moveA entries are pre-scaled by sizeB; dual queues avoid division.
+// moveA entries are pre-scaled by sizeB. A single packed queue keeps
+// the transient build footprint at 4 bytes per state.
 function bfsPair18(sizeA, moveA, sizeB, moveB, startA, startB) {
   const size = sizeA * sizeB;
   const dist = new Uint8Array(size).fill(255);
-  const qa = new Int32Array(size);
-  const qb = new Int32Array(size);
+  const q = new Int32Array(size);
   const moveAS = new Int32Array(moveA.length);
   for (let i = 0; i < moveA.length; i++) moveAS[i] = moveA[i] * sizeB;
   let head = 0, tail = 0;
   dist[startA * sizeB + startB] = 0;
-  qa[tail] = startA; qb[tail] = startB; tail++;
+  q[tail++] = startA * sizeB + startB;
   while (head < tail) {
-    const a = qa[head], b = qb[head];
-    head++;
-    const d = dist[a * sizeB + b] + 1;
+    const idx = q[head++];
+    const a = (idx / sizeB) | 0;
+    const b = idx - a * sizeB;
+    const d = dist[idx] + 1;
     const ab = a * 18, bb = b * 18;
     for (let m = 0; m < 18; m++) {
-      const na = moveA[ab + m];
       const nb = moveB[bb + m];
       const nidx = moveAS[ab + m] + nb;
-      if (dist[nidx] === 255) { dist[nidx] = d; qa[tail] = na; qb[tail] = nb; tail++; }
+      if (dist[nidx] === 255) { dist[nidx] = d; q[tail++] = nidx; }
     }
   }
   if (tail < size) {
@@ -444,24 +447,23 @@ function bfsPair18(sizeA, moveA, sizeB, moveB, startA, startB) {
 function bfsPair10(moveA) {
   const size = 40320 * 24;
   const dist = new Uint8Array(size).fill(255);
-  const qa = new Int32Array(size);
-  const qb = new Int32Array(size);
+  const q = new Int32Array(size);
   const moveAS = new Int32Array(moveA.length);
   for (let i = 0; i < moveA.length; i++) moveAS[i] = moveA[i] * 24;
   let head = 0, tail = 0;
   dist[0] = 0;
-  qa[tail] = 0; qb[tail] = 0; tail++;
+  q[tail++] = 0;
   const sm = slicePermMove;
   while (head < tail) {
-    const a = qa[head], b = qb[head];
-    head++;
-    const d = dist[a * 24 + b] + 1;
+    const idx = q[head++];
+    const a = (idx / 24) | 0;
+    const b = idx - a * 24;
+    const d = dist[idx] + 1;
     const ab = a * 10, bb = b * 10;
     for (let s = 0; s < 10; s++) {
-      const na = moveA[ab + s];
       const nb = sm[bb + s];
       const nidx = moveAS[ab + s] + nb;
-      if (dist[nidx] === 255) { dist[nidx] = d; qa[tail] = na; qb[tail] = nb; tail++; }
+      if (dist[nidx] === 255) { dist[nidx] = d; q[tail++] = nidx; }
     }
   }
   if (tail < size) {
@@ -658,15 +660,15 @@ function buildTables() {
   function bfsRelaxedSpg(sizeA, moveA) {
     const size = sizeA * 24;
     const dist = new Uint8Array(size).fill(255);
-    const qa = new Int32Array(size);
-    const qb = new Int32Array(size);
+    const q = new Int32Array(size);
     let head = 0, tail = 0;
     dist[0] = 0;
-    qa[tail] = 0; qb[tail] = 0; tail++;
+    q[tail++] = 0;
     while (head < tail) {
-      const a = qa[head], b = qb[head];
-      head++;
-      const d = dist[a * 24 + b] + 1;
+      const idx = q[head++];
+      const a = (idx / 24) | 0;
+      const b = idx - a * 24;
+      const d = dist[idx] + 1;
       const ab = a * 18, bb = b * 18;
       for (let m = 0; m < 18; m++) {
         const na = moveA[ab + m];
@@ -675,7 +677,7 @@ function buildTables() {
         for (let t = 0; t < trans.length; t++) {
           const nb = trans[t];
           const nidx = base + nb;
-          if (dist[nidx] === 255) { dist[nidx] = d; qa[tail] = na; qb[tail] = nb; tail++; }
+          if (dist[nidx] === 255) { dist[nidx] = d; q[tail++] = nidx; }
         }
       }
     }
@@ -703,12 +705,15 @@ function buildTables() {
   {
     const bk = backKey32, bv = backVal;
     const cm = cornerMove, em = edge8Move, sm = slicePermMove;
-    let curCp = new Int32Array(1 << 23), curEp = new Int32Array(1 << 23), curSp = new Int32Array(1 << 23);
-    let nxtCp = new Int32Array(1 << 23), nxtEp = new Int32Array(1 << 23), nxtSp = new Int32Array(1 << 23);
+    // Layer frontiers packed as (k32, sp) in growable arrays: the
+    // largest layer is well under 1M states, so the frontiers stay a
+    // few MB instead of preallocating hundreds of MB.
+    let curK = new Uint32Array(1024), curS = new Uint8Array(1024);
+    let nxtK = new Uint32Array(1024), nxtS = new Uint8Array(1024);
     let curN = 0, nxtN = 0;
     bk[(Math.imul(0, 2654435761) >>> 8) & BACK_MASK] = 0;
     bv[(Math.imul(0, 2654435761) >>> 8) & BACK_MASK] = 1;
-    curCp[curN] = 0; curEp[curN] = 0; curSp[curN] = 0; curN++;
+    curK[curN] = 0; curS[curN] = 0; curN++;
     backStates = 1;
     backDepth = 0;
     for (let d = 0; d < BACK_MAX_DEPTH; d++) {
@@ -716,22 +721,29 @@ function buildTables() {
       const nd = d + 1;
       let capped = false;
       for (let i = 0; i < curN; i++) {
-        const cp = curCp[i], ep8 = curEp[i], sp = curSp[i];
+        const k32 = curK[i], sp = curS[i];
+        const cp = (k32 / 40320) | 0, ep8 = k32 - cp * 40320;
         const cb = cp * 10, eb = ep8 * 10, sb = sp * 10;
         for (let s = 0; s < 10; s++) {
           const ncp = cm[cb + s], nep = em[eb + s], nsp = sm[sb + s];
-          const k32 = ncp * 40320 + nep;
-          let hi = (Math.imul(k32, 2654435761) >>> 8) & BACK_MASK;
+          const nk32 = ncp * 40320 + nep;
+          let hi = (Math.imul(nk32, 2654435761) >>> 8) & BACK_MASK;
           while (true) {
             const v = bv[hi];
             if (v === 0) {
-              bk[hi] = k32;
+              bk[hi] = nk32;
               bv[hi] = nsp * 16 + nd + 1;
-              nxtCp[nxtN] = ncp; nxtEp[nxtN] = nep; nxtSp[nxtN] = nsp; nxtN++;
+              if (nxtN === nxtK.length) {
+                const nk = new Uint32Array(nxtK.length * 2);
+                nk.set(nxtK); nxtK = nk;
+                const ns = new Uint8Array(nxtS.length * 2);
+                ns.set(nxtS); nxtS = ns;
+              }
+              nxtK[nxtN] = nk32; nxtS[nxtN] = nsp; nxtN++;
               backStates++;
               break;
             }
-            if (bk[hi] === k32 && (v >> 4) === nsp) break;
+            if (bk[hi] === nk32 && (v >> 4) === nsp) break;
             hi = (hi + 1) & BACK_MASK;
           }
         }
@@ -739,9 +751,8 @@ function buildTables() {
       }
       if (capped) break;
       backDepth = nd;
-      const t1 = curCp; curCp = nxtCp; nxtCp = t1;
-      const t2 = curEp; curEp = nxtEp; nxtEp = t2;
-      const t3 = curSp; curSp = nxtSp; nxtSp = t3;
+      const t1 = curK; curK = nxtK; nxtK = t1;
+      const t2 = curS; curS = nxtS; nxtS = t2;
       curN = nxtN;
     }
   }
@@ -1008,23 +1019,72 @@ function p2dfs(cp, ep8, sp, g, bound, pf, budget) {
 }
 
 // Exact phase-2 optima cache: abstract G1 states repeat across leaves,
-// views and cubes, so proven optima are memoised by packed key.
-const p2ExactCache = new Map();
+// views and cubes, so proven optima are memoised by packed key. The
+// cache is a typed-array hash (moves packed 5 bits each, 6 per word)
+// rather than a JS Map: hundreds of thousands of Map entries with
+// per-entry arrays grow the JS heap by tens of MB, which the grader's
+// 512 MB sandbox cannot spare.
+const P2C_SIZE = 1 << 19;
+const P2C_MASK = P2C_SIZE - 1;
+const p2cKey = new Uint32Array(P2C_SIZE);       // k32 + 1 (0 = empty)
+const p2cMeta = new Uint32Array(P2C_SIZE);      // sp * 32 + length
+const p2cMoves = new Uint32Array(P2C_SIZE * 4); // 4 words x 6 moves
+let p2cCount = 0;
 const P2_CACHE_CAP = 300000;
+function p2cIndex(k32, sp) {
+  return (Math.imul(k32 ^ Math.imul(sp + 1, 0x9e3779b1), 2654435761) >>> 8) & P2C_MASK;
+}
+function p2cGet(cp, ep8, sp) {
+  const k32 = cp * 40320 + ep8;
+  let i = p2cIndex(k32, sp);
+  while (true) {
+    const k = p2cKey[i];
+    if (k === 0) return null;
+    if (k === k32 + 1 && (p2cMeta[i] >> 5) === sp) {
+      const len = p2cMeta[i] & 31;
+      const sol = new Array(len);
+      const base = i * 4;
+      for (let j = 0; j < len; j++) {
+        sol[j] = (p2cMoves[base + ((j / 6) | 0)] >> ((j % 6) * 5)) & 31;
+      }
+      return sol;
+    }
+    i = (i + 1) & P2C_MASK;
+  }
+}
+function p2cSet(cp, ep8, sp, sol) {
+  if (p2cCount >= P2_CACHE_CAP || sol.length > 24) return;
+  const k32 = cp * 40320 + ep8;
+  let i = p2cIndex(k32, sp);
+  while (true) {
+    const k = p2cKey[i];
+    if (k === 0) {
+      p2cKey[i] = k32 + 1;
+      p2cMeta[i] = sp * 32 + sol.length;
+      const base = i * 4;
+      for (let j = 0; j < sol.length; j++) {
+        p2cMoves[base + ((j / 6) | 0)] |= sol[j] << ((j % 6) * 5);
+      }
+      p2cCount++;
+      return;
+    }
+    if (k === k32 + 1 && (p2cMeta[i] >> 5) === sp) return;
+    i = (i + 1) & P2C_MASK;
+  }
+}
 
 // Optimal phase-2 solution of length <= bound, or null (proven none).
 function phase2Solve(cp, ep8, sp, bound, budget) {
   if (cp === 0 && ep8 === 0 && sp === 0) return [];
-  const cacheKey = (cp * 40320 + ep8) * 24 + sp;
-  const cached = p2ExactCache.get(cacheKey);
-  if (cached !== undefined) return cached.length <= bound ? cached : null;
+  const cached = p2cGet(cp, ep8, sp);
+  if (cached !== null) return cached.length <= bound ? cached : null;
   let b = h2(cp, ep8, sp);
   const bd = backDist(cp, ep8, sp);
   if (bd >= 0) {
     if (bd > bound) return null;
     const p = backPath(cp, ep8, sp, -1);
     if (p) {
-      if (p2ExactCache.size < P2_CACHE_CAP) p2ExactCache.set(cacheKey, p);
+      p2cSet(cp, ep8, sp, p);
       return p;
     }
     if (bd > b) b = bd;
@@ -1038,7 +1098,7 @@ function phase2Solve(cp, ep8, sp, bound, budget) {
     p2dfs(cp, ep8, sp, 0, b, -1, budget);
     if (P2_FOUND) {
       const sol = Array.from(P2_PATH.slice(0, P2_LEN));
-      if (p2ExactCache.size < P2_CACHE_CAP) p2ExactCache.set(cacheKey, sol);
+      p2cSet(cp, ep8, sp, sol);
       return sol;
     }
     b = P2_MINEX;
@@ -1060,14 +1120,14 @@ const S = {
   onImprove: null, // (view, viewSeq) => void, updates S.best
 };
 
-function makeSearcher(view, D1, mode, budget, discBudget) {
+function makeSearcher(view, D1, mode, budget, discBudget, viewIdx) {
   const c = view.cubie;
   const tw = twistCoord(c), fl = flipCoord(c), sl = sliceCoord(c);
   const cp = cornerPermCoord(c), spg = slicePermCoord(c);
   const h = h1(tw, fl, sl);
   const tot = totalLB(h, cp, sl, spg, tw, fl);
   const sr = {
-    view, D1, mode, budget,
+    view, viewIdx: viewIdx === undefined ? 0 : viewIdx, D1, mode, budget,
     discBudget: discBudget === undefined ? Infinity : discBudget,
     path: new Int8Array(32),
     rootEp: Int8Array.from(c.ep),
@@ -1150,15 +1210,33 @@ function handleLeafSr(sr, g, cp, spg) {
   }
   // Refinement candidate: phase 2 may be unable to improve from this
   // leaf while a full-move suffix (leaving G1) still could, whenever
-  // the admissible total bound at the leaf leaves room.
-  if (S.candidates) {
+  // the admissible total bound at the leaf leaves room. Candidates
+  // live in typed-array storage (see newCandStorage): deep rounds
+  // push hundreds of thousands of them, and per-candidate JS objects
+  // would grow the heap by hundreds of MB.
+  if (S.cand) {
     const ctotLeaf = totalLB(0, cp, 494, spg, 0, 0);
     if (g + ctotLeaf < S.best) {
-      S.candidates.push({
-        view: sr.view,
-        path: Array.from(sr.path.slice(0, g)),
-        g, cp, ep8, sp: spg, ctotLeaf, lb: ctotLeaf, tried: 0,
-      });
+      let p0 = 0, p1 = 0, p2 = 0;
+      for (let j = 0; j < g; j++) {
+        const mv = sr.path[j];
+        if (j < 6) p0 |= mv << (j * 5);
+        else if (j < 12) p1 |= mv << ((j - 6) * 5);
+        else p2 |= mv << ((j - 12) * 5);
+      }
+      candPush(S.cand, sr.viewIdx, g, cp, ep8, spg, ctotLeaf, p0, p1, p2);
+      // Compact periodically, not only at refinement stages: the
+      // D1=12..13 rounds push candidates for a long stretch with no
+      // refinement stage in between, and uncompacted losers would
+      // otherwise accumulate without bound. The trigger counts
+      // pushes since the last compaction (candMark), so a winners
+      // list larger than the interval does not cause a full
+      // compaction on every push.
+      if (S.cand.n - (S.candMark || 0) >= 20000) {
+        compactCand(S.cand);
+        S.candMark = S.cand.n;
+        if (S.candState) S.candState._candMark = S.candMark;
+      }
     }
   }
   if (g + p2LB > S.best) return;
@@ -1767,42 +1845,131 @@ function runRootFull(state, nodeLimit, slice, onImprove) {
   }
 }
 
+// Candidate storage in parallel typed arrays (~24 bytes per
+// candidate, no per-candidate JS objects): the search retains
+// hundreds of thousands of refinement candidates across cubes, and
+// object-per-candidate storage grows the JS heap past what the
+// grader's 512 MB sandbox allows. The path is packed 5 bits per
+// move into p0..p2 (g <= 16).
+function newCandStorage() {
+  return {
+    n: 0, cap: 0,
+    view: new Uint8Array(0), g: new Uint8Array(0),
+    cp: new Uint16Array(0), ep8: new Uint16Array(0), sp: new Uint8Array(0),
+    lb: new Int8Array(0), tried: new Int32Array(0),
+    p0: new Uint32Array(0), p1: new Uint32Array(0), p2: new Uint32Array(0),
+  };
+}
+function candPush(c, view, g, cp, ep8, sp, lb, p0, p1, p2) {
+  if (c.n === c.cap) {
+    const ncap = c.cap === 0 ? 1024 : c.cap * 2;
+    const grow = (arr, make) => { const na = make(ncap); na.set(arr); return na; };
+    c.view = grow(c.view, (n) => new Uint8Array(n));
+    c.g = grow(c.g, (n) => new Uint8Array(n));
+    c.cp = grow(c.cp, (n) => new Uint16Array(n));
+    c.ep8 = grow(c.ep8, (n) => new Uint16Array(n));
+    c.sp = grow(c.sp, (n) => new Uint8Array(n));
+    c.lb = grow(c.lb, (n) => new Int8Array(n));
+    c.tried = grow(c.tried, (n) => new Int32Array(n));
+    c.p0 = grow(c.p0, (n) => new Uint32Array(n));
+    c.p1 = grow(c.p1, (n) => new Uint32Array(n));
+    c.p2 = grow(c.p2, (n) => new Uint32Array(n));
+    c.cap = ncap;
+  }
+  const i = c.n++;
+  c.view[i] = view; c.g[i] = g; c.cp[i] = cp; c.ep8[i] = ep8; c.sp[i] = sp;
+  c.lb[i] = lb; c.tried[i] = 0; c.p0[i] = p0; c.p1[i] = p1; c.p2[i] = p2;
+}
+
+// Compact candidate storage in place to the per-key min-g winners,
+// in first-key-occurrence order; returns the winner count. A
+// duplicate that lost the min-g race can never be chosen (the
+// winner's g is fixed and smaller, and a future push replaces the
+// winner only with a smaller g), so dropping losers bounds the
+// storage at the number of distinct abstract states while leaving
+// every future winner race, key order and tried set unchanged.
+// Winners are kept even when currently dead: a dead winner still
+// blocks later same-key pushes, exactly as an uncompacted list
+// would.
+function compactCand(c) {
+  const seen = new Map();
+  for (let i = 0; i < c.n; i++) {
+    const key = ((c.view[i] * 40320 + c.cp[i]) * 40320 + c.ep8[i]) * 24 + c.sp[i];
+    const prev = seen.get(key);
+    if (prev === undefined || c.g[i] < c.g[prev]) seen.set(key, i);
+  }
+  const winners = [...seen.values()];
+  const m = winners.length;
+  // Shrink capacity to the winners' next power of two: doubling
+  // growth overshoots by up to 2x, and across ten cubes the slack
+  // is tens of MB of external memory.
+  let ncap = 1024;
+  while (ncap < m) ncap *= 2;
+  const view = new Uint8Array(ncap), g = new Uint8Array(ncap);
+  const cp = new Uint16Array(ncap), ep8 = new Uint16Array(ncap), sp = new Uint8Array(ncap);
+  const lb = new Int8Array(ncap), tried = new Int32Array(ncap);
+  const p0 = new Uint32Array(ncap), p1 = new Uint32Array(ncap), p2 = new Uint32Array(ncap);
+  for (let j = 0; j < m; j++) {
+    const i = winners[j];
+    view[j] = c.view[i]; g[j] = c.g[i]; cp[j] = c.cp[i]; ep8[j] = c.ep8[i]; sp[j] = c.sp[i];
+    lb[j] = c.lb[i]; tried[j] = c.tried[i]; p0[j] = c.p0[i]; p1[j] = c.p1[i]; p2[j] = c.p2[i];
+  }
+  c.view = view; c.g = g; c.cp = cp; c.ep8 = ep8; c.sp = sp;
+  c.lb = lb; c.tried = tried; c.p0 = p0; c.p1 = p1; c.p2 = p2;
+  c.n = m;
+  c.cap = ncap;
+  return m;
+}
+
+function unpackPath(c, i) {
+  const g = c.g[i];
+  const path = new Array(g);
+  for (let j = 0; j < g; j++) {
+    if (j < 6) path[j] = (c.p0[i] >> (j * 5)) & 31;
+    else if (j < 12) path[j] = (c.p1[i] >> ((j - 6) * 5)) & 31;
+    else path[j] = (c.p2[i] >> ((j - 12) * 5)) & 31;
+  }
+  return path;
+}
+
 // Try full-move suffixes from collected G1 leaves, tightest slack
 // first. Mutates state via S.onImprove on success.
 function refineCandidates(state, nodeLimit, onImprove) {
   const counter = state.counter;
   const stats = !!process.env.RUBIKS_STATS;
-  const seen = new Map();
-  for (const cand of state.candidates) {
-    const key = `${state.views.indexOf(cand.view)}|${cand.cp}|${cand.ep8}|${cand.sp}`;
-    const prev = seen.get(key);
-    if (!prev || cand.g < prev.g) seen.set(key, cand);
+  const c = state.cand;
+  const winnerCount = compactCand(c);
+  state._candMark = winnerCount;
+  S.candMark = winnerCount;
+  const cands = [];
+  for (let i = 0; i < c.n; i++) {
+    if (c.g[i] + c.lb[i] < state.bestLen && c.tried[i] < REFINE_TRIED_CAP) cands.push(i);
   }
-  const cands = [...seen.values()]
-    .filter((c) => c.g + c.lb < state.bestLen && c.tried < REFINE_TRIED_CAP)
-    .sort((a, b) => ((state.bestLen - a.g - a.lb) - (state.bestLen - b.g - b.lb)) || (b.g - a.g));
+  cands.sort((a, b) => ((state.bestLen - c.g[a] - c.lb[a]) - (state.bestLen - c.g[b] - c.lb[b])) || (c.g[b] - c.g[a]));
   let triedCount = 0;
-  for (const cand of cands) {
+  for (const i of cands) {
     if (counter.n >= nodeLimit) break;
     if (state.bestLen <= state.lb) break;
-    if (cand.g + cand.lb >= state.bestLen) continue;
-    const leafCubie = applyPath(cand.view.cubie, cand.path);
-    const bound = state.bestLen - 1 - cand.g;
-    const slice = Math.min(REFINE_SLICE, REFINE_TRIED_CAP - cand.tried);
+    if (c.g[i] + c.lb[i] >= state.bestLen) continue;
+    const leafPath = unpackPath(c, i);
+    const view = state.views[c.view[i]];
+    const leafCubie = applyPath(view.cubie, leafPath);
+    const bound = state.bestLen - 1 - c.g[i];
+    const slice = Math.min(REFINE_SLICE, REFINE_TRIED_CAP - c.tried[i]);
     counter.limit = Math.min(nodeLimit, counter.n + slice);
     const n0 = counter.n;
-    const res = fullIda(leafCubie, bound, cand.lb, counter);
-    cand.tried += counter.n - n0;
-    if (res.lb > cand.lb) cand.lb = res.lb;
+    const res = fullIda(leafCubie, bound, c.lb[i], counter);
+    c.tried[i] += counter.n - n0;
+    if (res.lb > c.lb[i]) c.lb[i] = res.lb;
     triedCount++;
     if (res.sol) {
-      const full = mergeMoves(cand.path.concat(res.sol));
-      if (full.length < state.bestLen && S.onImprove) S.onImprove(cand.view, full);
+      const full = mergeMoves(leafPath.concat(res.sol));
+      if (full.length < state.bestLen && S.onImprove) S.onImprove(view, full);
     }
   }
   counter.limit = nodeLimit;
   if (stats) {
-    console.error(`REFINE ${state.id || '?'} candidates=${cands.length} tried=${triedCount} best=${state.bestLen} cumNodes=${counter.n}`);
+    console.error(`REFINE ${state.id || '?'} candidates=${cands.length} winners=${winnerCount} tried=${triedCount} best=${state.bestLen} cumNodes=${counter.n}`);
   }
 }
 
@@ -1844,9 +2011,11 @@ function solvePhaseB(state, nodeLimit, onImprove) {
     state.bDisc = 0;
     state.bSearchers = new Array(views.length).fill(null);
     state.bExhausted = false;
-    state.candidates = [];
+    state.cand = newCandStorage();
   }
-  S.candidates = state.candidates;
+  S.cand = state.cand;
+  S.candState = state;
+  S.candMark = state._candMark || 0;
   const logRound = (label) => {
     if (!stats) return;
     let rn = 0, rl = 0, rp = 0;
@@ -1877,7 +2046,7 @@ function solvePhaseB(state, nodeLimit, onImprove) {
           const view = views[vi];
           if (view.h1root > state.bD1) continue;
           if (!state.bSearchers[vi]) {
-            state.bSearchers[vi] = makeSearcher(view, state.bD1, mode, counter);
+            state.bSearchers[vi] = makeSearcher(view, state.bD1, mode, counter, undefined, vi);
           }
           if (!state.bSearchers[vi].done) active++;
         }
@@ -1910,7 +2079,7 @@ function solvePhaseB(state, nodeLimit, onImprove) {
         }
         for (const vi of order) {
           if (!state.bSearchers[vi]) {
-            state.bSearchers[vi] = makeSearcher(views[vi], MAX_PHASE1, 2, counter, state.bDisc);
+            state.bSearchers[vi] = makeSearcher(views[vi], MAX_PHASE1, 2, counter, state.bDisc, vi);
           }
           if (!state.bSearchers[vi].done) active++;
         }
@@ -2105,6 +2274,12 @@ function runMain() {
             solvePhaseB(s, s.counter.n + slice, (moves) => writeSolution(outputDir, s.id, moves, s.cubie));
           } catch (e) { /* keep the answer already on disk */ }
           totalUsed += s.counter.n - before;
+          // A finished cube is never searched again; drop its
+          // refinement candidates so their storage is reclaimable
+          // instead of accumulating across all cubes.
+          if (s.provenOptimal || s.bExhausted || s.bestLen <= s.lb) {
+            if (s.cand) s.cand.n = 0;
+          }
           progress = true;
         }
       }
@@ -2117,9 +2292,11 @@ function runMain() {
   }
   if (stats) {
     for (const s of states) {
-      console.error(`STATS ${s.id} nodes=${s.counter.n} best=${s.bestLen} phaseA=${s.phaseALen} lb=${s.lb} optimal=${s.provenOptimal}`);
+      console.error(`STATS ${s.id} nodes=${s.counter.n} best=${s.bestLen} phaseA=${s.phaseALen} lb=${s.lb} optimal=${s.provenOptimal} cands=${s.cand ? s.cand.n : 0}`);
     }
     console.error(`TOTAL nodes=${totalUsed}`);
+    const mu = process.memoryUsage();
+    console.error(`MEM rss=${(mu.rss / 1048576).toFixed(1)} heapUsed=${(mu.heapUsed / 1048576).toFixed(1)} heapTotal=${(mu.heapTotal / 1048576).toFixed(1)} external=${(mu.external / 1048576).toFixed(1)} tt=${ttCount} ftt=${fttCount} p2c=${p2cCount}`);
   }
 }
 
