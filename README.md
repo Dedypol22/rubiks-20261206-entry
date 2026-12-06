@@ -16,18 +16,22 @@ solved state. No precomputed tables are shipped.
 Phase A runs a plain two-phase IDA* from six views of the cube (three axis
 rotations, each for the cube and its inverse, conjugated so every view is a
 reachable cube state) and writes a valid solution for every instance before
-any long search starts. Phase B then tries to prove or find shorter solutions
-in stages of phase-1 depth limit (12, 13, ...): G1 leaves are collected by a
-resumable DFS pruned by phase-1 tables plus all-moves corner/slice projection
-bounds (deep stages run lower-bound passes so improving leaves surface early,
-with greedy leaf processing interleaved between collect chunks), into a
-priority queue keyed by total lower bound. For total length T in ascending
-order each promising leaf is checked with an optimal phase-2 IDA* bounded by
-the remaining length, accelerated by a backward table of exact phase-2
-distances within 7 moves of solved and context-aware memoized lower bounds,
-with deferred retries for expensive leaves. Search budgets are node counts
-only, so two runs always produce byte-identical output, and the total budget
-is calibrated to finish far inside the grader's time limit on one CPU.
+any long search starts. Phase B then improves those solutions in stages:
+complete phase-1 depth rounds (D1 up to 13) run as a resumable iterative DFS
+pruned by phase-1 tables plus all-moves total-length bounds (corner distance,
+slice projections, and a relaxed corner-permutation x slice-permutation joint
+bound), with every G1 leaf finished by an optimal phase-2 IDA* accelerated by
+a backward table of exact phase-2 distances within 7 moves of solved,
+context-aware memoized lower bounds, and an exact-result cache. Between depth
+rounds, a refinement stage tries full-move suffix searches (which may leave
+G1) from the most promising collected G1 leaves, a limited-discrepancy stage
+hunts deep phase-1 leaves with short phase 2, and a final full-move
+branch-and-bound runs from the root. Cubes are served in round-robin node
+slices weighted by improvability, and every improvement is written to disk
+immediately. Search budgets are node counts only, so two runs always produce
+byte-identical output; the global budget is calibrated to finish inside the
+grader's 60 s wall limit on one CPU, degrading gracefully on a slower CPU
+because Phase A answers are already on disk.
 
 Run with `node main.ts`, reading instances from `MAKEFUN_INPUT_DIR` and
 writing `solution.txt` files under `MAKEFUN_OUTPUT_DIR`. Self-tests live in

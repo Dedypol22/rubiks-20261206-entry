@@ -1,7 +1,8 @@
-// Self-tests for the Rubik's Cube solver (not run by the grader).
-// Verifies move identities, facelet<->cubie round-trips, and solves 200
-// random 16-18 move scrambles with both candidates:
-//   A = Phase A only, B = Phase A + Phase B (optimal improvement).
+// Self-tests for the Rubik's Cube solver v2 (not run by the grader).
+// Verifies move identities, facelet<->cubie round-trips, determinism, and
+// solves 200 random 16-18 move scrambles (seeded RNG, test only), every
+// solution replay-verified. Prints move distribution, score estimate,
+// nodes/cube, nodes/sec, and 10-cube set times.
 
 import {
   SOLVED_STR,
@@ -9,6 +10,7 @@ import {
   applyMovesFacelet,
   cubieRoundTrip,
   solveCube,
+  getBuildStats,
 } from './main.ts';
 
 function mulberry32(seed) {
@@ -51,7 +53,8 @@ function assert(cond, msg) {
 const tBuild0 = performance.now();
 buildTables();
 const buildMs = performance.now() - tBuild0;
-console.log(`table build: ${buildMs.toFixed(0)} ms`);
+const bs = getBuildStats();
+console.log(`table build: ${buildMs.toFixed(0)} ms (backStates=${bs.backStates} backDepth=${bs.backDepth} cpSlice=${bs.useCpSlice})`);
 
 // ---- move identities
 for (const f of FACES) {
@@ -90,15 +93,19 @@ console.log('facelet<->cubie round-trips (200): OK');
   const cube = applyMovesFacelet(SOLVED_STR, known);
   const rr = solveCube(cube, { phaseB: true });
   assert(applyMovesFacelet(cube, rr.moves) === SOLVED_STR, 'known 16-move scramble replays');
-  console.log(`edge cases: OK (known 16-move scramble solved in ${rr.length})`);
+  // determinism: same cube solved twice gives identical moves
+  const rr2 = solveCube(cube, { phaseB: true });
+  assert(rr.moves.join(' ') === rr2.moves.join(' '), 'determinism: identical moves on re-solve');
+  console.log(`edge cases: OK (known 16-move scramble solved in ${rr.length}, lb=${rr.lb}, optimal=${rr.provenOptimal})`);
 }
 
-// ---- candidate comparison on 200 scrambles
+// ---- 200-scramble benchmark
 function runCandidate(label, phaseB) {
   const lens = [];
   let scoreSum = 0;
   let nodesSum = 0;
   let worstMs = 0;
+  let optimalCount = 0;
   const setTimes = [];
   const t0 = performance.now();
   let setStart = performance.now();
@@ -112,7 +119,8 @@ function runCandidate(label, phaseB) {
     lens.push(r.length);
     scoreSum += scoreEstimate(par, r.length);
     nodesSum += r.nodes;
-    if ((i + 1) % 10 === 0 && setTimes.length < 3) {
+    if (r.provenOptimal) optimalCount++;
+    if ((i + 1) % 10 === 0) {
       setTimes.push(performance.now() - setStart);
       setStart = performance.now();
     }
@@ -123,18 +131,25 @@ function runCandidate(label, phaseB) {
   const min = Math.min(...lens);
   const max = Math.max(...lens);
   const meanScore = scoreSum / lens.length;
+  const nodesPerSec = Math.round(nodesSum / (totalMs / 1000));
+  const worstSet = Math.max(...setTimes);
   console.log(
     `${label}: moves min=${min} mean=${mean.toFixed(2)} max=${max} ` +
     `meanScoreEst=${meanScore.toFixed(1)} (total est ${(meanScore * 1000).toFixed(0)}) ` +
     `time=${(totalMs / 1000).toFixed(1)}s worstCube=${worstMs.toFixed(0)}ms ` +
-    `avgNodes=${Math.round(nodesSum / lens.length)} ` +
-    `set10times=[${setTimes.map((t) => (t / 1000).toFixed(2) + 's').join(', ')}]`
+    `avgNodes=${Math.round(nodesSum / lens.length)} nodesPerSec=${nodesPerSec} ` +
+    `provenOptimal=${optimalCount}/200 ` +
+    `set10 first3=[${setTimes.slice(0, 3).map((t) => (t / 1000).toFixed(2) + 's').join(', ')}] worstSet=${(worstSet / 1000).toFixed(2)}s`
   );
-  return { mean, max, meanScore, totalMs, setTimes };
+  return { mean, max, meanScore, totalMs, nodesPerSec, worstSet };
 }
 
 const candA = runCandidate('Candidate A (Phase A only)', false);
 const candB = runCandidate('Candidate B (Phase A+B)', true);
 
 console.log(`table build: ${buildMs.toFixed(0)} ms`);
+console.log(
+  `TARGETS: mean<=17.2 (${candB.mean.toFixed(2)}), scoreEst>=840000 (${(candB.meanScore * 1000).toFixed(0)}), ` +
+  `worstCubeMoves<=20 (${candB.max}), build<=2000ms (${buildMs.toFixed(0)}), worstSet10<=20s (${(candB.worstSet / 1000).toFixed(2)}s + build)`
+);
 console.log('ALL TESTS PASSED');
