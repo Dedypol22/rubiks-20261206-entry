@@ -1,15 +1,16 @@
-// Rubik's Cube solver v4 for make.fun rubiks-cube-solver-01-run-20261206.
-// Coordinate-level Kociemba two-phase search, rebuilt from the v4 spec:
-//  - all tables built at runtime from a 3D cubie model, typed arrays only
-//  - 48 symmetry views (24 rotations x {cube, inverse}); Phase A finds a
-//    fast fallback in every view, Phase B runs phase-1 depth rounds
-//    (leaves at any depth) over the best views, tightening a global best
-//    with optimal phase 2 (backward tail table) at every promising leaf
-//  - refinement: split re-solve + window polish via full-move IDA*
+// Rubik's Cube solver v5 for make.fun rubiks-cube-solver-01-run-20261206.
+// Kociemba two-phase, rebuilt from the v5 spec. What is new vs v4:
+//  - only 6 distinct orientations (3 axes x {cube, inverse}): rotations
+//    about the U/D axis preserve phase-1 and phase-2 distances exactly,
+//    so v4's 48 views re-enumerated identical trees up to 8x.
+//  - phase-1 rounds to D1=12 for all cubes, then selective D1=13 rounds
+//    (the depth that first reaches 18 on the practice set: split 13+5)
+//    for improvable cubes, under contiguous per-cube node budgets.
+//  - leaner hot loop: cpSpgPrune dropped (measured: it never bound in
+//    practice); twistFlipPrune KEPT (it cuts D1=12/13 trees 2-3x, worth
+//    far more than the ~30% node-rate it costs).
+//  - phase 2 exact via depth-8 backward table + IDA* (unchanged, cheap).
 //  - deterministic: budgets are node counts only (no clocks, no RNG).
-//  - the hot loop is a lean recursive DFS: flat typed arrays, no
-//    per-node allocation, children ordered by (total bound, h1).
-
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -17,14 +18,15 @@ const FACES = ['U', 'R', 'F', 'D', 'L', 'B'];
 const SOLVED_STR = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
 const FACE_OF_CHAR = { U: 0, R: 1, F: 2, D: 3, L: 4, B: 5 };
 
-// Budgets (node counts; calibrated on 1 CPU after measuring nodes/s).
-let GLOBAL_BUDGET = 32000000;
-const PER_CUBE_BUDGET = 6000000;
-const PER_VIEW_A_SLICE = 250000; // Phase A node cap per view
-const A_D1_SLICE = 150000;       // Phase A node cap per D1 attempt
-const D1_MAX = 14;               // deepest phase-1 round
-const BACK_DEPTH = 8;            // backward phase-2 table depth
-const BACK_CAP = 12000000;       // max backward-table states
+// Budgets (node counts; calibrated on 1 CPU).
+let GLOBAL_BUDGET = 80000000;
+const PER_CUBE_BUDGET = 4000000;   // pass 1 per-cube cap (D1 <= 12)
+const PASS2_CUBE_BUDGET = 14000000; // pass 2 per-cube cap (D1 = 13 top groups + refine)
+const PER_VIEW_A_SLICE = 120000;   // Phase A node cap per orientation
+const A_D1_SLICE = 80000;          // Phase A node cap per D1 attempt
+const D1_MAIN = 12;                // main rounds
+const D1_EXT = 13;                 // extension rounds
+const BACK_DEPTH = 8;              // backward phase-2 table depth
 const BACK_SIZE = 1 << 24;
 const BACK_MASK = BACK_SIZE - 1;
 const ABORT = { abort: true };
@@ -66,8 +68,6 @@ for (let i = 0; i < 54; i++) {
 function faceletIndex(pos, nor) {
   return FACELET_BY_POS_NOR.get(posKey(pos) * 6 + normalFace(nor));
 }
-
-// dir: +1 = +90 deg (right-hand rule), -1 = -90 deg, 2 = 180 deg
 function rotVec(axis, dir, v) {
   const x = v[0], y = v[1], z = v[2];
   if (axis === 0) {
@@ -84,7 +84,6 @@ function rotVec(axis, dir, v) {
   if (dir === -1) return [y, -x, z];
   return [-x, -y, z];
 }
-
 // 18 moves: index = face*3 + (power-1); power 1 = CW, 2 = half, 3 = CCW
 const MOVE_DEST = [];
 for (let m = 0; m < 18; m++) {
@@ -92,7 +91,7 @@ for (let m = 0; m < 18; m++) {
   const power = (m % 3) + 1;
   const axis = FACE_AXIS[face];
   const sign = FACE_SIGN[face];
-  const dir = power === 2 ? 2 : power === 1 ? -sign : sign; // CW = -90 about normal
+  const dir = power === 2 ? 2 : power === 1 ? -sign : sign;
   const dest = new Int8Array(54);
   for (let i = 0; i < 54; i++) {
     let p = FACELET_POS[i];
@@ -141,7 +140,7 @@ const CORNER_FACELETS = CORNER_POS.map((pos) => {
 });
 const EDGE_FACELETS = EDGE_POS.map((pos) => {
   const idxs = faceletsAtPos(pos);
-  const primaryAxis = pos[1] !== 0 ? 1 : 2; // UD edges: U/D facelet first; slice: F/B first
+  const primaryAxis = pos[1] !== 0 ? 1 : 2;
   const p = idxs.find((i) => FACELET_NOR[i][primaryAxis] !== 0);
   const q = idxs.find((i) => i !== p);
   return [p, q];
@@ -209,11 +208,8 @@ function cubieToColours(cubie) {
   }
   return colours;
 }
-
-// Cubie moves derived from the facelet permutations:
-// out.cp[j] = state.cp[MOVE_CP[m][j]], out.co[j] = state.co[...] + MOVE_CO[m][j]
 const MOVE_CP = [], MOVE_CO = [], MOVE_EP = [], MOVE_EO = [];
-const DESTPOS = []; // DESTPOS[m][i] = position the cubie at i moves to
+const DESTPOS = [];
 {
   const solvedColours = new Int8Array(54);
   for (let i = 0; i < 54; i++) solvedColours[i] = (i / 9) | 0;
@@ -259,11 +255,6 @@ function inverseCubie(s) {
 function isSolvedCubie(s) {
   for (let i = 0; i < 8; i++) if (s.cp[i] !== i || s.co[i] !== 0) return false;
   for (let i = 0; i < 12; i++) if (s.ep[i] !== i || s.eo[i] !== 0) return false;
-  return true;
-}
-function cubieEquals(a, b) {
-  for (let i = 0; i < 8; i++) if (a.cp[i] !== b.cp[i] || a.co[i] !== b.co[i]) return false;
-  for (let i = 0; i < 12; i++) if (a.ep[i] !== b.ep[i] || a.eo[i] !== b.eo[i]) return false;
   return true;
 }
 
@@ -338,8 +329,6 @@ function flipCoord(s) {
   for (let i = 0; i < 11; i++) v += s.eo[i] * POW2[i];
   return v;
 }
-// slice coordinate: combination rank of the 4 slice-edge positions;
-// solved (positions 8,9,10,11) = 494.
 function sliceCoord(s) {
   let v = 0, k = 1;
   for (let i = 0; i < 12; i++) {
@@ -374,7 +363,7 @@ const P2_FACE = P2_MOVES.map((m) => (m / 3) | 0);
 let tablesBuilt = false;
 let twistMove, flipMove, sliceMove, cornerMove18, cornerMove, edge8Move, slicePermMove, spgenMove;
 let twistSlicePrune, flipSlicePrune, twistFlipPrune, cornerSlicePrune, edgeSlicePrune;
-let cornerDist, edgeSliceAllPrune, cpSpgPrune, spgTrans;
+let cornerDist, edgeSliceAllPrune;
 let backKey32, backVal, backDepth = 0, backStates = 0;
 
 function backDist(cp, ep8, sp) {
@@ -384,16 +373,6 @@ function backDist(cp, ep8, sp) {
     const v = backVal[i];
     if (v === 0) return -1;
     if (backKey32[i] === k32 && (v >> 4) === sp) return (v & 15) - 1;
-    i = (i + 1) & BACK_MASK;
-  }
-}
-function backInsert(cp, ep8, sp, d) {
-  const k32 = cp * 40320 + ep8;
-  let i = (Math.imul(k32, 2654435761) >>> 8) & BACK_MASK;
-  while (true) {
-    const v = backVal[i];
-    if (v === 0) { backKey32[i] = k32; backVal[i] = sp * 16 + d + 1; return true; }
-    if (backKey32[i] === k32 && (v >> 4) === sp) return false;
     i = (i + 1) & BACK_MASK;
   }
 }
@@ -550,8 +529,6 @@ function buildTables() {
       }
     }
   }
-  // spgenMove[(slice*24 + spg)*18 + m]: slice-edge order (by position)
-  // after move m, for arbitrary states.
   spgenMove = new Uint8Array(495 * 24 * 18);
   {
     const pos = [0, 0, 0, 0];
@@ -596,7 +573,6 @@ function buildTables() {
     for (let d = 0; d < BACK_DEPTH; d++) {
       nxtN = 0;
       const nd = d + 1;
-      let capped = false;
       for (let i = 0; i < curN; i++) {
         const k32 = curK[i], sp = curS[i];
         const cp = (k32 / 40320) | 0, ep8 = k32 - cp * 40320;
@@ -624,9 +600,7 @@ function buildTables() {
             hi = (hi + 1) & BACK_MASK;
           }
         }
-        if (backStates > BACK_CAP) { capped = true; break; }
       }
-      if (capped) break;
       backDepth = nd;
       const t1 = curK; curK = nxtK; nxtK = t1;
       const t2 = curS; curS = nxtS; nxtS = t2;
@@ -656,7 +630,6 @@ function buildTables() {
       }
     }
   }
-  // Distance (18 moves) to bring slice edges home: (slice, spg) -> (494, 0).
   edgeSliceAllPrune = new Uint8Array(495 * 24).fill(255);
   {
     const queue = new Int32Array(495 * 24);
@@ -674,49 +647,6 @@ function buildTables() {
       }
     }
   }
-  // Relaxed joint bound coupling cornerPerm with the slice-edge order.
-  spgTrans = [];
-  for (let spg = 0; spg < 24; spg++) {
-    for (let m = 0; m < 18; m++) {
-      let mask = 0;
-      for (let slice = 0; slice < 495; slice++) {
-        mask |= 1 << spgenMove[(slice * 24 + spg) * 18 + m];
-      }
-      const list = [];
-      for (let v = 0; v < 24; v++) if (mask & (1 << v)) list.push(v);
-      spgTrans.push(Int8Array.from(list));
-    }
-  }
-  cpSpgPrune = (() => {
-    const sizeA = 40320, moveA = cornerMove18;
-    const size = sizeA * 24;
-    const dist = new Uint8Array(size).fill(255);
-    const q = new Int32Array(size);
-    let head = 0, tail = 0;
-    dist[0] = 0;
-    q[tail++] = 0;
-    while (head < tail) {
-      const idx = q[head++];
-      const a = (idx / 24) | 0;
-      const b = idx - a * 24;
-      const d = dist[idx] + 1;
-      const ab = a * 18, bb = b * 18;
-      for (let m = 0; m < 18; m++) {
-        const na = moveA[ab + m];
-        const base = na * 24;
-        const trans = spgTrans[bb + m];
-        for (let t = 0; t < trans.length; t++) {
-          const nb = trans[t];
-          const nidx = base + nb;
-          if (dist[nidx] === 255) { dist[nidx] = d; q[tail++] = nidx; }
-        }
-      }
-    }
-    if (tail < size) {
-      for (let i = 0; i < size; i++) if (dist[i] === 255) dist[i] = 0;
-    }
-    return dist;
-  })();
 
   tablesBuilt = true;
 }
@@ -740,8 +670,6 @@ function totalLB(h, cp, slice, spg) {
   if (cd > t) t = cd;
   const es = edgeSliceAllPrune[slice * 24 + spg];
   if (es > t) t = es;
-  const cs = cpSpgPrune[cp * 24 + spg];
-  if (cs > t) t = cs;
   return t;
 }
 
@@ -792,8 +720,6 @@ for (let pf = -1; pf < 6; pf++) {
   for (let m = 0; m < 18; m++) if (faceAllowed(pf, (m / 3) | 0)) list.push(m);
   ALLOWED_MOVES.push(Int8Array.from(list));
 }
-// Cheap polish: swap adjacent commuting (opposite-face) moves and
-// re-merge; accept only shorter verified sequences.
 function polishMoves(seq, cubie) {
   let cur = seq;
   for (let pass = 0; pass < 4; pass++) {
@@ -817,16 +743,14 @@ function polishMoves(seq, cubie) {
 }
 
 // ---------------------------------------------------------------- shared search state
-let BUD = null;            // {n, limit} node counter for the current cube
-let BEST = 99;             // best total length (view space) for current cube
-let ONIMPROVE = null;      // (view, viewSeq) => new best length
-let CUR_VIEW = null;       // view of the current round
-let CUR_ROOT_EP = null;    // root edge permutation of the current view
-let CUR_D1 = 0;            // phase-1 depth limit of the current round
+let BUD = null;
+let BEST = 99;
+let ONIMPROVE = null;
+let CUR_VIEW = null;
+let CUR_ROOT_EP = null;
+let CUR_D1 = 0;
 const PATH = new Int8Array(32);
 
-// Per-depth child scratch for the recursive DFS (shared by all DFS
-// variants; they never run re-entrantly).
 const KD_M = [], KD_TW = [], KD_FL = [], KD_SL = [], KD_CP = [], KD_SPG = [], KD_H = [], KD_TOT = [];
 for (let d = 0; d < 32; d++) {
   KD_M.push(new Int8Array(18));
@@ -839,12 +763,9 @@ for (let d = 0; d < 32; d++) {
   KD_TOT.push(new Int8Array(18));
 }
 
-// Generate pruned children of the node at depth g. Ordering is
-// best-first: the child with the smallest (total bound, h1) is moved
-// to the front so the dive reaches a good leaf immediately and the
-// global best tightens early; the rest stay in generated order. This
-// is ~19% faster per node than a full insertion sort and scores the
-// same on the practice set (identical moves in the controlled runs).
+// Generate pruned children of the node at depth g. Best-first: the child
+// with the smallest (total bound, h1) moves to the front; the rest stay
+// in generated order.
 function genKids(g, tw, fl, sl, cp, spg, pf, hLim, totLim) {
   const ms = KD_M[g], tws = KD_TW[g], fls = KD_FL[g], sls = KD_SL[g];
   const cps = KD_CP[g], spgs = KD_SPG[g], hs = KD_H[g], tots = KD_TOT[g];
@@ -862,16 +783,20 @@ function genKids(g, tw, fl, sl, cp, spg, pf, hLim, totLim) {
     const hc = twistFlipPrune[ctw * 2048 + cfl];
     if (hc > ch) ch = hc;
     if (g1 + ch > hLim) continue;
+    if (g1 + ch > totLim) continue;
     const ccp = cornerMove18[cb + m];
     const cspg = spgenMove[gb + m];
     let ctot = ch;
     const cd = cornerDist[ccp];
-    if (cd > ctot) ctot = cd;
+    if (cd > ctot) {
+      if (g1 + cd > totLim) continue;
+      ctot = cd;
+    }
     const es = edgeSliceAllPrune[csl * 24 + cspg];
-    if (es > ctot) ctot = es;
-    const cs = cpSpgPrune[ccp * 24 + cspg];
-    if (cs > ctot) ctot = cs;
-    if (g1 + ctot > totLim) continue;
+    if (es > ctot) {
+      if (g1 + es > totLim) continue;
+      ctot = es;
+    }
     const i = cnt++;
     ms[i] = m; tws[i] = ctw; fls[i] = cfl; sls[i] = csl;
     cps[i] = ccp; spgs[i] = cspg; hs[i] = ch; tots[i] = ctot;
@@ -956,9 +881,6 @@ function ttSet(key, lb) {
   }
 }
 
-// Reconstruct a shortest phase-2 path by descending the backward table,
-// respecting the previous-face pruning context. Null when the context
-// blocks every exact descent (caller falls back to DFS).
 function backPath(cp, ep8, sp, pf) {
   const d0 = backDist(cp, ep8, sp);
   if (d0 < 0) return null;
@@ -1017,7 +939,6 @@ function p2dfs(cp, ep8, sp, g, bound, pf) {
         P2_LEN = g + p.length;
         return true;
       }
-      // context blocks exact descent: fall through to move search
     } else if (rem <= backDepth) {
       if (g + backDepth + 1 < P2_MINEX) P2_MINEX = g + backDepth + 1;
       return false;
@@ -1060,13 +981,12 @@ function p2dfs(cp, ep8, sp, g, bound, pf) {
 }
 
 // Exact phase-2 optima cache: abstract G1 states repeat across leaves,
-// views and cubes, so proven optima are memoised by packed key in
-// typed arrays (moves packed 5 bits each, 6 per word).
+// views and cubes, so proven optima are memoised by packed key.
 const P2C_SIZE = 1 << 19;
 const P2C_MASK = P2C_SIZE - 1;
-const p2cKey = new Uint32Array(P2C_SIZE);       // k32 + 1 (0 = empty)
-const p2cMeta = new Uint32Array(P2C_SIZE);      // sp * 32 + length
-const p2cMoves = new Uint32Array(P2C_SIZE * 4); // 4 words x 6 moves
+const p2cKey = new Uint32Array(P2C_SIZE);
+const p2cMeta = new Uint32Array(P2C_SIZE);
+const p2cMoves = new Uint32Array(P2C_SIZE * 4);
 let p2cCount = 0;
 const P2_CACHE_CAP = 300000;
 function p2cIndex(k32, sp) {
@@ -1166,6 +1086,9 @@ function dfsCollect(g, tw, fl, sl, cp, spg, pf, D1, leaves, cap) {
   }
 }
 
+const LEAF_HIST = new Int32Array(16);
+let LEAF_COUNT = 0, P2_CALLS = 0, P2_NODES = 0, FULL_NODES = 0;
+
 function handleLeaf(g, cp, spg) {
   const p2a = cornerSlicePrune[cp * 24 + spg];
   if (g + p2a >= BEST) return;
@@ -1237,10 +1160,6 @@ function fullIda(cubie, bound, budget) {
   const cp = cornerPermCoord(cubie), spg = slicePermCoord(cubie);
   let b = totalLB(h1(tw, fl, sl), cp, sl, spg);
   if (b > bound) return null;
-  // IDA* by unit steps: genKids prunes by admissible bounds but does
-  // not report the next bound, so jump-by-MINEX would stall; the
-  // failed trees grow exponentially, so unit steps cost ~1.3x the
-  // final tree.
   while (b <= bound) {
     F_FOUND = false;
     F_MINEX = Infinity;
@@ -1250,10 +1169,6 @@ function fullIda(cubie, bound, budget) {
   }
   return null;
 }
-
-// Instrumentation counters (stats only, no effect on search).
-const LEAF_HIST = new Int32Array(16);
-let LEAF_COUNT = 0, P2_CALLS = 0, P2_NODES = 0, FULL_NODES = 0;
 
 // Re-solve every suffix of the best sequence with bound len-1.
 function refineSplits(state, nodeLimit, onImprove) {
@@ -1283,8 +1198,7 @@ function refineSplits(state, nodeLimit, onImprove) {
   FULL_NODES += BUD.n - nStart;
 }
 
-// Replace a window of the best sequence by a shorter equivalent one:
-// solve the inverse of the window's permutation with bound w-1.
+// Replace a window of the best sequence by a shorter equivalent one.
 function refineWindows(state, nodeLimit, onImprove) {
   const cubie = state.cubie;
   const nStart = BUD.n;
@@ -1344,12 +1258,10 @@ function allRotationDests() {
   }
   return list;
 }
+const AXIS_OF_FACE = [0, 1, 2, 0, 1, 2];
 function buildViews(colours) {
   const views = [];
   for (const dest of allRotationDests()) {
-    // Conjugate state: rotate the cube and relabel colours by the same
-    // rotation (centres map to centres). Rotating colours alone would
-    // flip edge parity and produce an unreachable cubie.
     const colourMap = new Int8Array(6);
     for (let f = 0; f < 6; f++) colourMap[f] = (dest[f * 9 + 4] / 9) | 0;
     const rotated = new Int8Array(54);
@@ -1357,8 +1269,12 @@ function buildViews(colours) {
     const cubie = coloursToCubie(rotated);
     const back = new Array(6);
     for (let f = 0; f < 6; f++) back[colourMap[f]] = f;
-    views.push({ cubie, back, inverse: false });
-    views.push({ cubie: inverseCubie(cubie), back, inverse: true });
+    // Axis of this rotation: which original face lands on the U centre.
+    const inv = new Int8Array(54);
+    for (let i = 0; i < 54; i++) inv[dest[i]] = i;
+    const axis = AXIS_OF_FACE[(inv[4] / 9) | 0];
+    views.push({ cubie, back, inverse: false, axis });
+    views.push({ cubie: inverseCubie(cubie), back, inverse: true, axis });
   }
   for (const v of views) {
     const c = v.cubie;
@@ -1367,6 +1283,18 @@ function buildViews(colours) {
     v.totRoot = totalLB(v.h1root, cornerPermCoord(c), sl, slicePermCoord(c));
   }
   return views;
+}
+// One representative per distinct (axis, inverse) group: rotations about
+// the U/D axis (and U<->D swaps) preserve phase-1/phase-2 distances, so
+// the other views in the group enumerate the same tree.
+function groupReps(views) {
+  const seen = new Map();
+  const reps = [];
+  for (const v of views) {
+    const key = v.axis * 2 + (v.inverse ? 1 : 0);
+    if (!seen.has(key)) { seen.set(key, v); reps.push(v); }
+  }
+  return reps;
 }
 function mapBackMoves(view, moves) {
   const ms = view.inverse ? invertMoves(moves) : moves;
@@ -1426,17 +1354,18 @@ function solvePhaseA(colours) {
   buildTables();
   const cubie = coloursToCubie(colours);
   const views = buildViews(colours);
+  const reps = groupReps(views);
   const counter = { n: 0, limit: Infinity };
   BUD = counter;
   let best = null;
   let bestLen = Infinity;
   let lb = 0;
-  for (const v of views) if (v.totRoot > lb) lb = v.totRoot;
-  const order = views.map((v, i) => i)
-    .sort((a, b) => (views[a].totRoot - views[b].totRoot) || (a - b));
+  for (const v of reps) if (v.totRoot > lb) lb = v.totRoot;
+  const order = reps.map((v, i) => i)
+    .sort((a, b) => (reps[a].totRoot - reps[b].totRoot) || (a - b));
   BEST = 99;
-  for (const vi of order) {
-    const view = views[vi];
+  for (const ri of order) {
+    const view = reps[ri];
     if (view.totRoot >= BEST) continue;
     let r = null;
     try { r = phaseAView(view, counter); } catch (e) { if (e !== ABORT) throw e; }
@@ -1452,10 +1381,10 @@ function solvePhaseA(colours) {
     }
   }
   if (best === null) {
-    // Fallback: identity view, deeper collect, generous phase-2 bound.
+    // Fallback: identity orientation, deeper collect, generous phase-2 bound.
     counter.limit = counter.n + 4000000;
     BEST = 99;
-    const view = views[0];
+    const view = reps[0];
     CUR_ROOT_EP = view.cubie.ep;
     const leaves = [];
     try {
@@ -1477,29 +1406,28 @@ function solvePhaseA(colours) {
       }
     }
   }
-  return { cubie, views, order, counter, best, bestLen, lb, phaseALen: bestLen, provenOptimal: false };
+  return { cubie, views, reps, order, counter, best, bestLen, lb, phaseALen: bestLen, provenOptimal: false };
 }
 
 // ---------------------------------------------------------------- Phase B
-// Phase B: phase-1 depth rounds D1 from the minimum h1root up to 14
-// over the top views (ordered by Phase A length), tightening a global
-// best with optimal phase 2 at every promising G1 leaf. Search state
-// persists across calls with larger node limits, so the global
-// two-pass budget can resume a cube mid-round. After the rounds,
+// Phase B: phase-1 depth rounds over the 6 orientation representatives,
+// tightening a global best with optimal phase 2 at every promising G1
+// leaf. Resumable across calls with larger node limits / d1max, so the
+// two-pass budget can resume a cube mid-round. After the D1_EXT rounds,
 // refinement (split re-solve + window polish) runs on leftover budget.
-const TOP_VIEWS = 8;
-function solvePhaseB(state, nodeLimit, onImprove) {
-  const { views, counter } = state;
+function solvePhaseB(state, nodeLimit, d1max, onImprove) {
+  const { reps, counter } = state;
   BUD = counter;
-  if (state.selViews === undefined) {
-    const scored = views.map((v, i) => ({ v, i }))
+  if (state.selGroups === undefined) {
+    const scored = reps.map((v, i) => ({ v, i }))
       .sort((a, b) => ((a.v.phaseABest === undefined ? 99 : a.v.phaseABest) - (b.v.phaseABest === undefined ? 99 : b.v.phaseABest))
         || (a.v.totRoot - b.v.totRoot) || (a.i - b.i));
-    state.selViews = scored.slice(0, TOP_VIEWS).map((x) => x.v);
+    state.selGroups = scored.map((x) => x.v);
     let minD1 = Infinity;
-    for (const v of state.selViews) if (v.h1root < minD1) minD1 = v.h1root;
+    for (const v of state.selGroups) if (v.h1root < minD1) minD1 = v.h1root;
     state.bD1 = minD1;
     state.bVi = 0;
+    state.bRefined = false;
     state.bDone = false;
   }
   BEST = state.bestLen;
@@ -1516,38 +1444,39 @@ function solvePhaseB(state, nodeLimit, onImprove) {
   try {
     while (!state.bDone && counter.n < nodeLimit) {
       if (state.bestLen <= state.lb) { state.provenOptimal = true; state.bDone = true; break; }
-      if (state.bD1 > D1_MAX) {
-        counter.limit = nodeLimit;
-        try {
-          refineSplits(state, nodeLimit, onImprove);
-          refineWindows(state, nodeLimit, onImprove);
-        } catch (e) { if (e !== ABORT) throw e; }
-        counter.limit = Infinity;
-        state.bDone = true;
+      if (state.bD1 > d1max) {
+        if (d1max >= D1_EXT && !state.bRefined) {
+          counter.limit = nodeLimit;
+          try {
+            refineSplits(state, nodeLimit, onImprove);
+            refineWindows(state, nodeLimit, onImprove);
+          } catch (e) { if (e !== ABORT) throw e; }
+          counter.limit = Infinity;
+          state.bRefined = true;
+        }
+        if (d1max >= D1_EXT) state.bDone = true;
         break;
       }
-      const view = state.selViews[state.bVi];
+      const view = state.selGroups[state.bVi];
       if (view && view.totRoot < BEST) {
         CUR_VIEW = view;
         CUR_ROOT_EP = view.cubie.ep;
         CUR_D1 = state.bD1;
         counter.limit = nodeLimit;
-        const n0 = counter.n;
         try {
           const c = view.cubie;
           dfsImprove(0, twistCoord(c), flipCoord(c), sliceCoord(c), cornerPermCoord(c), slicePermCoord(c), -1);
         } catch (e) { if (e !== ABORT) throw e; }
         state.bestLen = BEST;
         if (process.env.RUBIKS_STATS) {
-          console.error(`ROUND ${state.id || '?'} D1=${state.bD1} vi=${state.bVi} roundNodes=${counter.n - n0} best=${state.bestLen} cumNodes=${counter.n}`);
+          console.error(`ROUND ${state.id || '?'} D1=${state.bD1} vi=${state.bVi} best=${state.bestLen} cumNodes=${counter.n}`);
         }
       }
       state.bVi++;
-      if (state.bVi >= state.selViews.length) { state.bVi = 0; state.bD1++; }
+      if (state.bVi >= state.selGroups.length) { state.bVi = 0; state.bD1++; }
     }
   } catch (e) { if (e !== ABORT) throw e; }
   counter.limit = Infinity;
-  // Polish: commuting-swap + merge pass on the final sequence.
   if (state.best) {
     const polished = polishMoves(state.best, state.cubie);
     if (polished.length < state.bestLen) {
@@ -1602,7 +1531,8 @@ function solveCube(faceletStr, opts) {
   if (state.best === null) throw new Error('phase A failed');
   if (o.phaseB !== false) {
     const budget = o.nodeBudget !== undefined ? o.nodeBudget : PER_CUBE_BUDGET;
-    solvePhaseB(state, state.counter.n + budget, o.onImprove || null);
+    solvePhaseB(state, state.counter.n + budget, D1_MAIN, o.onImprove || null);
+    solvePhaseB(state, state.counter.n + budget, D1_EXT, o.onImprove || null);
   }
   return {
     moves: state.best.map(moveName),
@@ -1672,41 +1602,34 @@ function runMain() {
       } catch (e2) { /* ignore */ }
     }
   }
-  // Phase B: two passes over the global node budget. Cubes are served
-  // round-robin in fixed slices, most improvable first, so a slower
-  // grader CPU degrades gracefully instead of losing whole cubes.
+  // Phase B: pass 1 (D1 <= 12) then pass 2 (D1 = 13 + refinement) for
+  // improvable cubes. Contiguous per-cube node budgets, most improvable
+  // first; Phase A answers are already on disk, so a slower grader CPU
+  // degrades gracefully instead of losing whole cubes.
   const n = states.length;
   let totalUsed = 0;
   for (const s of states) totalUsed += s.counter.n;
   const improvability = (s) => Math.max(1, s.bestLen - s.lb);
-  const PASS_SLICE = 1500000;
-  const runPass = (budgetCap) => {
-    let guard = 0;
-    while (totalUsed < budgetCap && guard++ < 200) {
-      const active = states
-        .filter((s) => !s.provenOptimal && !s.bDone && s.bestLen > s.lb)
-        .sort((a, b) => (improvability(b) - improvability(a)) || (a.id < b.id ? -1 : 1));
-      if (active.length === 0) break;
-      let progress = false;
-      for (const s of active) {
-        if (totalUsed >= budgetCap) break;
-        if (s.provenOptimal || s.bDone || s.bestLen <= s.lb) continue;
-        const before = s.counter.n;
-        const slice = Math.min(PASS_SLICE, budgetCap - totalUsed);
-        if (slice <= 0) break;
-        try {
-          solvePhaseB(s, before + slice, (moves) => writeSolution(outputDir, s.id, moves, s.cubie));
-        } catch (e) { /* keep the answer already on disk */ }
-        const used = s.counter.n - before;
-        totalUsed += used;
-        if (used > 0) progress = true;
-      }
-      if (!progress) break;
+  const pass = (d1max, perCubeCap, onlyImprovable) => {
+    const ordered = states
+      .filter((s) => !s.provenOptimal && !s.bDone && s.bestLen > s.lb)
+      .sort((a, b) => (improvability(b) - improvability(a)) || (a.id < b.id ? -1 : 1));
+    for (const s of ordered) {
+      if (totalUsed >= GLOBAL_BUDGET) break;
+      if (onlyImprovable && s.bestLen - s.lb < 2) continue;
+      if (s.provenOptimal || s.bDone || s.bestLen <= s.lb) continue;
+      const before = s.counter.n;
+      const cap = Math.min(perCubeCap, GLOBAL_BUDGET - totalUsed);
+      if (cap <= 0) break;
+      try {
+        solvePhaseB(s, before + cap, d1max, (moves) => writeSolution(outputDir, s.id, moves, s.cubie));
+      } catch (e) { /* keep the answer already on disk */ }
+      totalUsed += s.counter.n - before;
     }
   };
   if (n > 0) {
-    runPass(Math.floor(GLOBAL_BUDGET * 0.55));
-    runPass(GLOBAL_BUDGET);
+    pass(D1_MAIN, PER_CUBE_BUDGET, false);
+    pass(D1_EXT, PASS2_CUBE_BUDGET, true);
   }
   if (stats) {
     for (const s of states) {
