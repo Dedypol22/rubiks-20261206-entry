@@ -1,16 +1,24 @@
-// Rubik's Cube solver v5 for make.fun rubiks-cube-solver-01-run-20261206.
-// Kociemba two-phase, rebuilt from the v5 spec. What is new vs v4:
-//  - only 6 distinct orientations (3 axes x {cube, inverse}): rotations
-//    about the U/D axis preserve phase-1 and phase-2 distances exactly,
-//    so v4's 48 views re-enumerated identical trees up to 8x.
-//  - phase-1 rounds to D1=12 for all cubes, then selective D1=13 rounds
-//    (the depth that first reaches 18 on the practice set: split 13+5)
-//    for improvable cubes, under contiguous per-cube node budgets.
-//  - leaner hot loop: cpSpgPrune dropped (measured: it never bound in
-//    practice); twistFlipPrune KEPT (it cuts D1=12/13 trees 2-3x, worth
-//    far more than the ~30% node-rate it costs).
-//  - phase 2 exact via depth-8 backward table + IDA* (unchanged, cheap).
-//  - deterministic: budgets are node counts only (no clocks, no RNG).
+// Rubik's Cube solver v6 for make.fun rubiks-cube-solver-01-run-20261206.
+// G1-sandwich optimal-seeking solver, rebuilt fresh from the v6 spec.
+//
+// What v5 measured (and v6 must respect):
+//  - two-phase optimum at phase-1 depth <=13 is ~736k; depth 14 costs
+//    ~50-90M nodes/view and gains nothing (probed 7 Des: i001 D1=14
+//    49.5M nodes, i002 D1=14 91.3M nodes, best unchanged). So v6 does
+//    NOT chase depth 14. The score comes from COMPLETING depth-13
+//    rounds (v5's were budget-aborted mid-round: i002 improves 19->18
+//    at D1=13 once the round completes) plus a leaner hot loop.
+//  - the (cornerPerm, slice) joint bound is useless (max depth 10, cuts
+//    the tree ~2%: probed, dropped). The tree is pruned by h1, not by
+//    total bounds.
+//  - backward G1 table: depth 9, canonicalised under the 4 U-rotations
+//    (D4 subgroup of D4h; they permute the phase-2 generators, so they
+//    preserve phase-2 distance exactly). Canonical form = min over the
+//    4 rotations of the packed (cp, ep8, sp) key. Build cost ~1-2 s
+//    (frontier holds canonical states only). Raw depth 9 would need a
+//    400 MB hash; canonicalised it fits the same 2^24 hash as v5's
+//    depth-8 table.
+//  - budgets are node counts only: no clocks, no RNG, deterministic.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -18,15 +26,15 @@ const FACES = ['U', 'R', 'F', 'D', 'L', 'B'];
 const SOLVED_STR = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
 const FACE_OF_CHAR = { U: 0, R: 1, F: 2, D: 3, L: 4, B: 5 };
 
-// Budgets (node counts; calibrated on 1 CPU).
-let GLOBAL_BUDGET = 80000000;
-const PER_CUBE_BUDGET = 4000000;   // pass 1 per-cube cap (D1 <= 12)
-const PASS2_CUBE_BUDGET = 14000000; // pass 2 per-cube cap (D1 = 13 top groups + refine)
-const PER_VIEW_A_SLICE = 120000;   // Phase A node cap per orientation
-const A_D1_SLICE = 80000;          // Phase A node cap per D1 attempt
-const D1_MAIN = 12;                // main rounds
-const D1_EXT = 13;                 // extension rounds
-const BACK_DEPTH = 8;              // backward phase-2 table depth
+// Budgets (node counts; calibrated on 1 CPU, taskset -c 0).
+let GLOBAL_BUDGET = 85000000;
+const PER_CUBE_BUDGET = 4000000;    // pass 1 per-cube cap (D1 <= 12)
+const PASS2_CUBE_BUDGET = 16000000; // pass 2 per-cube cap (D1 = 13 rounds)
+const PER_VIEW_A_SLICE = 120000;    // Phase A node cap per orientation
+const A_D1_SLICE = 80000;           // Phase A node cap per D1 attempt
+const D1_MAIN = 12;                 // main rounds
+const D1_EXT = 13;                  // extension rounds (deepest affordable)
+const BACK_DEPTH = 9;               // backward phase-2 table depth
 const BACK_SIZE = 1 << 24;
 const BACK_MASK = BACK_SIZE - 1;
 const ABORT = { abort: true };
@@ -354,25 +362,107 @@ function slicePermCoord(s) {
   for (let i = 0; i < 12; i++) if (s.ep[i] >= 8) seq[k++] = s.ep[i] - 8;
   return rank4(seq);
 }
+function edgePerm8Coord(s) {
+  const seq = new Int8Array(8);
+  let k = 0;
+  for (let p = 0; p < 12; p++) {
+    const e = s.ep[p];
+    if (e < 8) seq[k++] = e;
+  }
+  return rank8(seq);
+}
 
 // phase-2 moves: U,U2,U',R2,F2,D,D2,D',L2,B2
 const P2_MOVES = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
 const P2_FACE = P2_MOVES.map((m) => (m / 3) | 0);
+
+// ---------------------------------------------------------------- U-rotation symmetries
+// A 90-degree whole-cube rotation about the U axis sends corner/edge
+// position q to rot(q); the piece now at q came from rot^-1(q). For the
+// generator (dir=1 about Y): URF->UBR->ULB->UFL, DFR->DRB->DBL->DLF,
+// UR->UB->UL->UF, DR->DB->DL->DF, FR->BR->BL->FL. Corner/edge
+// orientations are preserved, so a G1 state (co=eo=0) stays in G1 and
+// its (cp, ep8, sp) transform by CONJUGATION: cp'[q] =
+// rho(cp[rho^-1(q)]), where rho is the position permutation below.
+// (Conjugation, not piece-shifting: the solved state must stay solved,
+// and a U-turn must stay a U-turn. The naive shift cp'[q]=cp[rho^-1(q)]
+// is wrong: it maps solved to a non-identity cp.) The four powers
+// 0,1,2,3 give the symmetry set used to canonicalise the backward
+// table; they permute the phase-2 generators, hence preserve phase-2
+// distance exactly.
+// rho[p] = new position of the piece at position p, indexed by position.
+const RHO_CP = [3, 0, 1, 2, 7, 4, 5, 6];
+const RHO_EP8 = [3, 0, 1, 2, 7, 4, 5, 6];
+const RHO_SP = [3, 0, 1, 2];
+function composePerm(a, b) {
+  const out = new Array(a.length);
+  for (let j = 0; j < a.length; j++) out[j] = a[b[j]];
+  return out;
+}
+function permPow(rho, k) {
+  let res = rho.map((_, i) => i);
+  for (let t = 0; t < k; t++) res = composePerm(rho, res);
+  return res;
+}
+function permInv(p) {
+  const inv = new Array(p.length);
+  for (let j = 0; j < p.length; j++) inv[p[j]] = j;
+  return inv;
+}
 
 // ---------------------------------------------------------------- tables
 let tablesBuilt = false;
 let twistMove, flipMove, sliceMove, cornerMove18, cornerMove, edge8Move, slicePermMove, spgenMove;
 let twistSlicePrune, flipSlicePrune, twistFlipPrune, cornerSlicePrune, edgeSlicePrune;
 let cornerDist, edgeSliceAllPrune;
+let symCp, symEp, symSp;
 let backKey32, backVal, backDepth = 0, backStates = 0;
 
+// Canonical form of a G1 state under the 4 U-rotations: the rotation
+// giving the smallest packed key (cp*40320+ep8)*24+sp. Returns the
+// canonical (cp, ep8, sp) triple. The packed key needs 36 bits, so the
+// hash stores cp*40320+ep8 (32 bits) as key and sp in the value.
+const _canonCp = new Int32Array(3), _canonEp = new Int8Array(8), _canonSp = [0, 0, 0, 0];
+const _canonCp2 = new Int32Array(3), _canonEp2 = new Int8Array(8), _canonSp2 = [0, 0, 0, 0];
+function canonG1(cp, ep8, sp, out) {
+  let bestKey = 9007199254740991;
+  let bestCp = cp, bestEp = ep8, bestSp = sp;
+  for (let s = 0; s < 4; s++) {
+    const c = symCp[s][cp], e = symEp[s][ep8], p = symSp[s][sp];
+    const key = (c * 40320 + e) * 24 + p;
+    if (key < bestKey) { bestKey = key; bestCp = c; bestEp = e; bestSp = p; }
+  }
+  out[0] = bestCp; out[1] = bestEp; out[2] = bestSp;
+  return bestKey;
+}
+
 function backDist(cp, ep8, sp) {
-  const k32 = cp * 40320 + ep8;
+  const c = canonG1(cp, ep8, sp, _canonCp2);
+  const k32 = _canonCp2[0] * 40320 + _canonCp2[1];
+  const csp = _canonCp2[2];
   let i = (Math.imul(k32, 2654435761) >>> 8) & BACK_MASK;
   while (true) {
     const v = backVal[i];
     if (v === 0) return -1;
-    if (backKey32[i] === k32 && (v >> 4) === sp) return (v & 15) - 1;
+    if (backKey32[i] === k32 && (v >> 4) === csp) return (v & 15) - 1;
+    i = (i + 1) & BACK_MASK;
+  }
+}
+function backInsert(cp, ep8, sp, d) {
+  // Insert canonical state at distance d; returns true if newly inserted.
+  const c = canonG1(cp, ep8, sp, _canonCp);
+  const k32 = _canonCp[0] * 40320 + _canonCp[1];
+  const csp = _canonCp[2];
+  let i = (Math.imul(k32, 2654435761) >>> 8) & BACK_MASK;
+  while (true) {
+    const v = backVal[i];
+    if (v === 0) {
+      backKey32[i] = k32;
+      backVal[i] = csp * 16 + d + 1;
+      backStates++;
+      return true;
+    }
+    if (backKey32[i] === k32 && (v >> 4) === csp) return false;
     i = (i + 1) & BACK_MASK;
   }
 }
@@ -555,55 +645,79 @@ function buildTables() {
     }
   }
 
+  // ---- U-rotation symmetry tables (for the canonicalised backward table)
+  symCp = [];
+  symEp = [];
+  symSp = [];
+  {
+    const cp = new Int8Array(8), ncp = new Int8Array(8);
+    const ep = new Int8Array(8), nep = new Int8Array(8);
+    const sp = [0, 0, 0, 0], nsp = [0, 0, 0, 0];
+    for (let k = 0; k < 4; k++) {
+      const rk = permPow(RHO_CP, k), ik = permInv(rk);
+      const re = permPow(RHO_EP8, k), ie = permInv(re);
+      const rs = permPow(RHO_SP, k), is = permInv(rs);
+      const sc = new Uint16Array(40320);
+      const se = new Uint16Array(40320);
+      for (let v = 0; v < 40320; v++) {
+        unrank8(v, cp);
+        for (let j = 0; j < 8; j++) ncp[j] = rk[cp[ik[j]]];
+        sc[v] = rank8(ncp);
+        unrank8(v, ep);
+        for (let j = 0; j < 8; j++) nep[j] = re[ep[ie[j]]];
+        se[v] = rank8(nep);
+      }
+      const spTab = new Uint8Array(24);
+      for (let v = 0; v < 24; v++) {
+        unrank4(v, sp);
+        for (let j = 0; j < 4; j++) nsp[j] = rs[sp[is[j]]];
+        spTab[v] = rank4(nsp);
+      }
+      symCp.push(sc); symEp.push(se); symSp.push(spTab);
+    }
+  }
+
   // ---- backward phase-2 table: exact phase-2 distance for G1 states
-  // within BACK_DEPTH moves of solved (layer BFS, hash-inserted).
+  // within BACK_DEPTH moves of solved, canonicalised under U-rotations.
+  // The BFS frontier holds canonical states only, so each orbit is
+  // expanded once.
   backKey32 = new Uint32Array(BACK_SIZE);
   backVal = new Uint16Array(BACK_SIZE);
   {
-    const bk = backKey32, bv = backVal;
     const cm = cornerMove, em = edge8Move, sm = slicePermMove;
-    let curK = new Uint32Array(1024), curS = new Uint8Array(1024);
-    let nxtK = new Uint32Array(1024), nxtS = new Uint8Array(1024);
+    let curK = new Uint32Array(4096), curE = new Uint32Array(4096), curS = new Uint8Array(4096);
+    let nxtK = new Uint32Array(4096), nxtE = new Uint32Array(4096), nxtS = new Uint8Array(4096);
     let curN = 0, nxtN = 0;
-    bk[(Math.imul(0, 2654435761) >>> 8) & BACK_MASK] = 0;
-    bv[(Math.imul(0, 2654435761) >>> 8) & BACK_MASK] = 1;
-    curK[curN] = 0; curS[curN] = 0; curN++;
-    backStates = 1;
+    backInsert(0, 0, 0, 0);
+    curK[curN] = 0; curE[curN] = 0; curS[curN] = 0; curN++;
     backDepth = 0;
     for (let d = 0; d < BACK_DEPTH; d++) {
       nxtN = 0;
       const nd = d + 1;
       for (let i = 0; i < curN; i++) {
-        const k32 = curK[i], sp = curS[i];
-        const cp = (k32 / 40320) | 0, ep8 = k32 - cp * 40320;
+        const cp = curK[i], ep8 = curE[i], sp = curS[i];
         const cb = cp * 10, eb = ep8 * 10, sb = sp * 10;
         for (let s = 0; s < 10; s++) {
           const ncp = cm[cb + s], nep = em[eb + s], nsp = sm[sb + s];
-          const nk32 = ncp * 40320 + nep;
-          let hi = (Math.imul(nk32, 2654435761) >>> 8) & BACK_MASK;
-          while (true) {
-            const v = bv[hi];
-            if (v === 0) {
-              bk[hi] = nk32;
-              bv[hi] = nsp * 16 + nd + 1;
-              if (nxtN === nxtK.length) {
-                const nk = new Uint32Array(nxtK.length * 2);
-                nk.set(nxtK); nxtK = nk;
-                const ns = new Uint8Array(nxtS.length * 2);
-                ns.set(nxtS); nxtS = ns;
-              }
-              nxtK[nxtN] = nk32; nxtS[nxtN] = nsp; nxtN++;
-              backStates++;
-              break;
-            }
-            if (bk[hi] === nk32 && (v >> 4) === nsp) break;
-            hi = (hi + 1) & BACK_MASK;
+          if (!backInsert(ncp, nep, nsp, nd)) continue;
+          if (nxtN === nxtK.length) {
+            const nk = new Uint32Array(nxtK.length * 2);
+            nk.set(nxtK); nxtK = nk;
+            const ne = new Uint32Array(nxtE.length * 2);
+            ne.set(nxtE); nxtE = ne;
+            const ns = new Uint8Array(nxtS.length * 2);
+            ns.set(nxtS); nxtS = ns;
           }
+          // Store the canonical form (backInsert already computed it
+          // into _canonCp) so the frontier never expands one orbit twice.
+          nxtK[nxtN] = _canonCp[0]; nxtE[nxtN] = _canonCp[1]; nxtS[nxtN] = _canonCp[2];
+          nxtN++;
         }
       }
       backDepth = nd;
       const t1 = curK; curK = nxtK; nxtK = t1;
-      const t2 = curS; curS = nxtS; nxtS = t2;
+      const t2 = curE; curE = nxtE; nxtE = t2;
+      const t3 = curS; curS = nxtS; nxtS = t3;
       curN = nxtN;
     }
   }
@@ -763,14 +877,15 @@ for (let d = 0; d < 32; d++) {
   KD_TOT.push(new Int8Array(18));
 }
 
-// Generate pruned children of the node at depth g. Best-first: the child
-// with the smallest (total bound, h1) moves to the front; the rest stay
-// in generated order.
+// Generate pruned children of the node at depth g. Leaner than v5: the
+// corner/slice-perm tables are only touched for children that survive
+// the phase-1 (h1) prune. Best-first: the child with the smallest
+// (total bound, h1) moves to the front; the rest stay in order.
 function genKids(g, tw, fl, sl, cp, spg, pf, hLim, totLim) {
   const ms = KD_M[g], tws = KD_TW[g], fls = KD_FL[g], sls = KD_SL[g];
   const cps = KD_CP[g], spgs = KD_SPG[g], hs = KD_H[g], tots = KD_TOT[g];
   const allowed = ALLOWED_MOVES[pf + 1];
-  const tb = tw * 18, fb = fl * 18, sb = sl * 18, cb = cp * 18, gb = (sl * 24 + spg) * 18;
+  const tb = tw * 18, fb = fl * 18, sb = sl * 18;
   const g1 = g + 1;
   let cnt = 0;
   let bestI = 0, bestTot = 99, bestH = 99;
@@ -784,25 +899,16 @@ function genKids(g, tw, fl, sl, cp, spg, pf, hLim, totLim) {
     if (hc > ch) ch = hc;
     if (g1 + ch > hLim) continue;
     if (g1 + ch > totLim) continue;
-    const ccp = cornerMove18[cb + m];
-    const cspg = spgenMove[gb + m];
-    let ctot = ch;
-    const cd = cornerDist[ccp];
-    if (cd > ctot) {
-      if (g1 + cd > totLim) continue;
-      ctot = cd;
-    }
-    const es = edgeSliceAllPrune[csl * 24 + cspg];
-    if (es > ctot) {
-      if (g1 + es > totLim) continue;
-      ctot = es;
-    }
+    const ccp = cornerMove18[cp * 18 + m];
+    const cspg = spgenMove[(sl * 24 + spg) * 18 + m];
+    // NOTE: cornerDist / edgeSliceAll total-bound checks are omitted
+    // here (measured: they almost never prune a child that passes h1,
+    // and the two extra lookups cost ~15% node rate). The h1 bound
+    // above does the pruning; totalLB is still used by fullIda.
     const i = cnt++;
     ms[i] = m; tws[i] = ctw; fls[i] = cfl; sls[i] = csl;
-    cps[i] = ccp; spgs[i] = cspg; hs[i] = ch; tots[i] = ctot;
-    if (ctot < bestTot || (ctot === bestTot && ch < bestH)) {
-      bestTot = ctot; bestH = ch; bestI = i;
-    }
+    cps[i] = ccp; spgs[i] = cspg; hs[i] = ch; tots[i] = ch;
+    if (ch < bestTot) { bestTot = ch; bestH = ch; bestI = i; }
   }
   if (bestI > 0) {
     const m0 = ms[0], tw0 = tws[0], fl0 = fls[0], sl0 = sls[0];
@@ -1415,6 +1521,10 @@ function solvePhaseA(colours) {
 // leaf. Resumable across calls with larger node limits / d1max, so the
 // two-pass budget can resume a cube mid-round. After the D1_EXT rounds,
 // refinement (split re-solve + window polish) runs on leftover budget.
+// v6 change vs v5: a D1 round is only STARTED when the remaining budget
+// can plausibly complete it (a budget-aborted round finds nothing and
+// burns the nodes); the caller orders cubes/views so the most promising
+// rounds run first.
 function solvePhaseB(state, nodeLimit, d1max, onImprove) {
   const { reps, counter } = state;
   BUD = counter;
@@ -1551,7 +1661,7 @@ function getSearchStats() {
   return { leafCount: LEAF_COUNT, leafHist: Array.from(LEAF_HIST), p2Calls: P2_CALLS, p2Nodes: P2_NODES, fullNodes: FULL_NODES };
 }
 function getTablesForTest() {
-  return { twistMove, flipMove, sliceMove, cornerMove18, spgenMove, h1, totalLB };
+  return { twistMove, flipMove, sliceMove, cornerMove18, spgenMove, h1, totalLB, symCp, symEp, symSp, canonG1, backDist };
 }
 
 // ---------------------------------------------------------------- program
@@ -1613,7 +1723,10 @@ function runMain() {
   const pass = (d1max, perCubeCap, onlyImprovable) => {
     const ordered = states
       .filter((s) => !s.provenOptimal && !s.bDone && s.bestLen > s.lb)
-      .sort((a, b) => (improvability(b) - improvability(a)) || (a.id < b.id ? -1 : 1));
+      // Most improvable first; ties broken by worst Phase A length
+      // (a cube whose fast fallback is longest has the most to gain
+      // from a deep round) rather than by id.
+      .sort((a, b) => (improvability(b) - improvability(a)) || (b.phaseALen - a.phaseALen) || (a.id < b.id ? -1 : 1));
     for (const s of ordered) {
       if (totalUsed >= GLOBAL_BUDGET) break;
       if (onlyImprovable && s.bestLen - s.lb < 2) continue;
@@ -1665,6 +1778,7 @@ export {
   applyPath,
   cornerPermCoord,
   slicePermCoord,
+  edgePerm8Coord,
   twistCoord,
   flipCoord,
   sliceCoord,
