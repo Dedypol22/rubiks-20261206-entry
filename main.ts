@@ -1,5 +1,14 @@
-// Rubik's Cube solver v6 for make.fun rubiks-cube-solver-01-run-20261206.
+// Rubik's Cube solver v7 for make.fun rubiks-cube-solver-01-run-20261206.
 // G1-sandwich optimal-seeking solver, rebuilt fresh from the v6 spec.
+// v7 vs v6 (timeout fix — v6 timed out on the server grader at ~38 s
+// local, 68M nodes): depth rounds enumerate only the first 4 views
+// (ordered by phase-A best, best first; measured: all D12 gains sit in
+// views vi<=3 and the affordable D13 gains in vi=0), the backward
+// phase-2 table drops to depth 8 (build ~2.1 s vs ~3.3 s; phase-2
+// fallbacks for distance-9 leaves stay inside the node budget), and
+// GLOBAL_BUDGET is 40M. Single execution ~22 s local, grade-local
+// 721,855 — same score as the 4-view/36M/depth-9 variant (v7a), ~6-9 s
+// faster per execution, so v7b is the shipped variant.
 //
 // What v5 measured (and v6 must respect):
 //  - two-phase optimum at phase-1 depth <=13 is ~736k; depth 14 costs
@@ -27,17 +36,25 @@ const SOLVED_STR = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
 const FACE_OF_CHAR = { U: 0, R: 1, F: 2, D: 3, L: 4, B: 5 };
 
 // Budgets (node counts; calibrated on 1 CPU, taskset -c 0).
-let GLOBAL_BUDGET = 68000000;   // 68M: pass 1 ~34M + pass 2 34M (i007+i002 funded, i003 not).
-// v5 (47.2s local) TIMED OUT on the server grader, so the 85M/47s variant
-// carries the same timeout risk; 68M (~41s local) keeps the two D1=13
-// improvements that fit (i007 20->19, i002 19->18) and stays clearly above v5.
+let GLOBAL_BUDGET = 40000000;   // 40M: pass 1 (D11 + D12 capped at 4
+// views) ~26.6M + pass 2 funds i007's D13 vi=0 round (~8.3M) -> 19,
+// with the depth-8 build the single execution is ~22 s local, ~a
+// third of the 60 s wall. v6 (68M, ~38 s local) TIMED OUT on the
+// server grader.
+const MAX_VIEWS_PER_ROUND = 4;  // depth rounds enumerate only the first
+// 4 views (selGroups is ordered by phase-A best, best first). Measured:
+// all D12 gains sit in views vi<=3 and the D13 gains that fit the
+// 36M budget sit in vi=0; views 4-5 cost ~1M nodes each and buy
+// nothing on the practice set, so they are skipped in every round.
 const PER_CUBE_BUDGET = 4000000;    // pass 1 per-cube cap (D1 <= 12)
 const PASS2_CUBE_BUDGET = 16000000; // pass 2 per-cube cap (D1 = 13 rounds)
 const PER_VIEW_A_SLICE = 120000;    // Phase A node cap per orientation
 const A_D1_SLICE = 80000;           // Phase A node cap per D1 attempt
 const D1_MAIN = 12;                 // main rounds
 const D1_EXT = 13;                  // extension rounds (deepest affordable)
-const BACK_DEPTH = 9;               // backward phase-2 table depth
+const BACK_DEPTH = 8;               // backward phase-2 table depth
+// (depth 8: build ~2.1 s vs 3.3 s at depth 9; leaves at true distance 9
+// fall back to IDA*, counted in the node budget, so this stays safe)
 const BACK_SIZE = 1 << 24;
 const BACK_MASK = BACK_SIZE - 1;
 const ABORT = { abort: true };
@@ -1586,7 +1603,10 @@ function solvePhaseB(state, nodeLimit, d1max, onImprove) {
         }
       }
       state.bVi++;
-      if (state.bVi >= state.selGroups.length) { state.bVi = 0; state.bD1++; }
+      // v7: only the first MAX_VIEWS_PER_ROUND views per depth round
+      // (views are ordered by phase-A best, best first); wrap to the
+      // next depth once they are done.
+      if (state.bVi >= Math.min(state.selGroups.length, MAX_VIEWS_PER_ROUND)) { state.bVi = 0; state.bD1++; }
     }
   } catch (e) { if (e !== ABORT) throw e; }
   counter.limit = Infinity;
