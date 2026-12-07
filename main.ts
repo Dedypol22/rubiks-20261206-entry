@@ -27,7 +27,10 @@ const SOLVED_STR = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
 const FACE_OF_CHAR = { U: 0, R: 1, F: 2, D: 3, L: 4, B: 5 };
 
 // Budgets (node counts; calibrated on 1 CPU, taskset -c 0).
-let GLOBAL_BUDGET = 85000000;
+let GLOBAL_BUDGET = 68000000;   // 68M: pass 1 ~34M + pass 2 34M (i007+i002 funded, i003 not).
+// v5 (47.2s local) TIMED OUT on the server grader, so the 85M/47s variant
+// carries the same timeout risk; 68M (~41s local) keeps the two D1=13
+// improvements that fit (i007 20->19, i002 19->18) and stays clearly above v5.
 const PER_CUBE_BUDGET = 4000000;    // pass 1 per-cube cap (D1 <= 12)
 const PASS2_CUBE_BUDGET = 16000000; // pass 2 per-cube cap (D1 = 13 rounds)
 const PER_VIEW_A_SLICE = 120000;    // Phase A node cap per orientation
